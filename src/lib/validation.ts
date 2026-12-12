@@ -5,14 +5,27 @@ import { UNITS, CATEGORIES, CURRENCIES, MAX_PRICE_MINOR, ALL_SUBS, COMMENT_MAX, 
 const m = (ar: string, en: string) => `${ar}|${en}`;
 
 // Global fallback so built-in Zod messages ("Required", type errors...) are bilingual too.
-z.setErrorMap((issue, ctx) => {
-  if (issue.code === "invalid_type" && issue.received === "undefined") return { message: m("هذا الحقل مطلوب", "This field is required") };
-  if (issue.code === "invalid_type") return { message: m("نوع القيمة غير صحيح", "Invalid value type") };
-  if (issue.code === "too_big") return { message: m("القيمة طويلة جداً", "Value is too long") };
-  if (issue.code === "too_small") return { message: m("القيمة قصيرة جداً", "Value is too short") };
-  if (issue.code === "invalid_enum_value") return { message: m("القيمة غير مسموح بها", "Value not allowed") };
-  return { message: ctx.defaultError.includes("|") ? ctx.defaultError : m("قيمة غير صحيحة", "Invalid value") };
+// zod v4: per-schema / per-check messages still win over this; this only replaces Zod's built-in English text.
+z.config({
+  customError: (issue) => {
+    if (issue.code === "invalid_type" && issue.input === undefined) return m("هذا الحقل مطلوب", "This field is required");
+    if (issue.code === "invalid_type") return m("نوع القيمة غير صحيح", "Invalid value type");
+    if (issue.code === "too_big") return m("القيمة طويلة جداً", "Value is too long");
+    if (issue.code === "too_small") return m("القيمة قصيرة جداً", "Value is too short");
+    if (issue.code === "invalid_value") return m("القيمة غير مسموح بها", "Value not allowed");
+    return m("قيمة غير صحيحة", "Invalid value");
+  },
 });
+/**
+ * zod v4 applies .default() even when the field sits inside .optional()/.partial() and the key is absent.
+ * Update (PATCH) schemas must never invent values for omitted fields, so strip top-level defaults first.
+ */
+type NoDefaults<S extends z.ZodRawShape> = { [K in keyof S]: S[K] extends z.ZodDefault<infer I> ? I : S[K] };
+function withoutDefaults<S extends z.ZodRawShape>(shape: S): NoDefaults<S> {
+  const out: Record<string, z.ZodType> = {};
+  for (const [k, v] of Object.entries(shape)) out[k] = v instanceof z.ZodDefault ? (v.unwrap() as z.ZodType) : (v as z.ZodType);
+  return out as unknown as NoDefaults<S>;
+}
 const phone = z
   .string()
   .trim()
@@ -52,7 +65,7 @@ export function toEgE164(raw: string): string | null {
 }
 export const egWhatsapp = z.string().transform((v, ctx) => {
   const e = toEgE164(v);
-  if (!e) { ctx.addIssue({ code: z.ZodIssueCode.custom, message: m("رقم واتساب مصري غير صحيح (مثال 01012345678)", "Invalid Egyptian WhatsApp number (e.g. 01012345678)") }); return z.NEVER; }
+  if (!e) { ctx.addIssue({ code: "custom", message: m("رقم واتساب مصري غير صحيح (مثال 01012345678)", "Invalid Egyptian WhatsApp number (e.g. 01012345678)") }); return z.NEVER; }
   return e;
 });
 const storeBase = z.object({
@@ -83,7 +96,7 @@ export const pinFields = { latitude: lat, longitude: lng };
 const coordsRule = (v: { latitude?: number | null; longitude?: number | null }) => (v.latitude == null) === (v.longitude == null);
 const coordsMsg = { message: m("حدد الموقع على الخريطة كاملاً", "Set both latitude and longitude"), path: ["latitude"] };
 export const storeCreateSchema = storeBase.refine(medicalRule, medicalMsg).refine(craftRule, craftMsg).refine(coordsRule, coordsMsg);
-export const storeUpdateSchema = storeBase.partial().refine((v) => v.category === undefined || medicalRule(v), medicalMsg).refine(craftRule, craftMsg).refine(coordsRule, coordsMsg);
+export const storeUpdateSchema = z.object(withoutDefaults(storeBase.shape)).partial().refine((v) => v.category === undefined || medicalRule(v), medicalMsg).refine(craftRule, craftMsg).refine(coordsRule, coordsMsg);
 
 /** Listing = an ad/offer inside a store. Category comes from the store. */
 const listingBase = z.object({
@@ -122,10 +135,10 @@ export function priceProblem(v: PriceFields): [string, string] | null {
 }
 const priceRefine = (v: PriceFields, ctx: z.RefinementCtx) => {
   const p = priceProblem(v);
-  if (p) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [p[0]], message: p[1] });
+  if (p) ctx.addIssue({ code: "custom", path: [p[0]], message: p[1] });
 };
 export const listingCreateSchema = listingBase.superRefine(priceRefine).refine(coordsRule, coordsMsg);
-export const listingUpdateSchema = listingBase.omit({ storeId: true }).partial().refine(coordsRule, coordsMsg);
+export const listingUpdateSchema = z.object(withoutDefaults(listingBase.omit({ storeId: true }).shape)).partial().refine(coordsRule, coordsMsg);
 
 export const featuredSchema = z.object({
   listingIds: z.array(z.string().cuid()).max(3, m("تقدر تختار 3 إعلانات مميزة كحد أقصى", "You can feature at most 3 listings"))
@@ -208,7 +221,7 @@ export const profileSchema = z.object({
   phone: phone.nullish().or(z.literal("").transform(() => null)),
   locale: z.enum(["ar", "en"]).optional(),
   ...pinFields,
-  addressNote: landmark(160).optional(),
+  addressNote: z.string().trim().max(160, m("العلامة المميزة طويلة جداً", "Landmark is too long")).optional(),
 }).refine(coordsRule, coordsMsg);
 export const changePasswordSchema = z.object({ currentPassword: z.string().min(1).max(128), newPassword: passwordSchema });
 export const changeEmailSchema = z.object({ password: z.string().min(1).max(128), newEmail: email });
@@ -235,7 +248,7 @@ export type ListQuery = z.infer<typeof listQuerySchema>;
 const nameAr = (max: number) => z.string().trim().min(1, m("الاسم بالعربي مطلوب", "Arabic name is required")).max(max, m("الاسم طويل جداً", "Name is too long"));
 const optName = (max: number) => z.string().trim().max(max, m("الاسم طويل جداً", "Name is too long")).optional().default("");
 export const sectionSchema = z.object({ nameAr: nameAr(40), nameEn: optName(40) });
-export const sectionUpdateSchema = sectionSchema.partial();
+export const sectionUpdateSchema = z.object(withoutDefaults(sectionSchema.shape)).partial();
 export const reorderSchema = z.object({
   ids: z.array(z.string().cuid()).max(500).refine((a) => new Set(a).size === a.length, m("في عنصر مكرر", "Duplicate item")),
 });
@@ -262,10 +275,10 @@ const productFields = {
 };
 const oldPriceRule = (v: { price?: number | null; oldPrice?: number | null }, ctx: z.RefinementCtx) => {
   if (v.oldPrice != null && v.price != null && v.oldPrice <= v.price)
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["oldPrice"], message: m("السعر قبل الخصم لازم يكون أكبر من السعر الحالي", "Old price must be higher than the current price") });
+    ctx.addIssue({ code: "custom", path: ["oldPrice"], message: m("السعر قبل الخصم لازم يكون أكبر من السعر الحالي", "Old price must be higher than the current price") });
 };
 export const productCreateSchema = z.object(productFields).superRefine(oldPriceRule).refine(coordsRule, coordsMsg);
-export const productUpdateSchema = z.object(productFields).partial().superRefine(oldPriceRule).refine(coordsRule, coordsMsg);
+export const productUpdateSchema = z.object(withoutDefaults(productFields)).partial().superRefine(oldPriceRule).refine(coordsRule, coordsMsg);
 export const productQuickSchema = z.object({ price: moneyReq().optional(), oldPrice: moneyOpt(), inStock: z.boolean().optional(), featured: z.boolean().optional() })
   .refine((v) => Object.values(v).some((x) => x !== undefined), m("لا يوجد تغيير", "Nothing to change")).superRefine(oldPriceRule);
 export type ProductInput = z.infer<typeof productCreateSchema>;
