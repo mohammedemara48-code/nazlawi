@@ -213,7 +213,7 @@ describe("category stores & store page", () => {
 
 function videoReq(cookie: string, fields: Record<string, string>, data: Buffer | string, type: string, name: string) {
   const fd = new FormData();
-  fd.set("file", new Blob([data], { type }), name);
+  fd.set("file", new Blob([typeof data === "string" ? data : new Uint8Array(data)], { type }), name);
   for (const [k, v] of Object.entries(fields)) fd.set(k, v);
   return new Request(`${BASE}/api/videos`, { method: "POST", body: fd, headers: { cookie, "accept-language": "en" } });
 }
